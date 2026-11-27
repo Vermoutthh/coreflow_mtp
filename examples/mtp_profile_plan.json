@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "context_step": 2048,
+  "max_context_length": 8192,
+  "reuse": false,
+  "demand_kind": "recorded_workflow",
+  "demand_trace": "/path/to/recorded_workflow_nodes.json",
+  "metadata": {
+    "model": "/path/to/Qwen3.5-9B",
+    "model_id": "/path/to/Qwen3.5-9B",
+    "generation_policy_id": "greedy-seed17-max96",
+    "engine_version": "0.18.1",
+    "hardware": "REPLACE_WITH_ACTUAL_GPU_MODEL_AND_ID",
+    "dtype": "bfloat16",
+    "gpus_per_instance": 1,
+    "workload_id": "REPLACE_WITH_RECORDED_WORKLOAD_ID"
+  },
+  "calibrations": [
+    {
+      "name": "Plan_full_K3",
+      "agent_id": "Plan",
+      "context_lower": 0,
+      "context_upper": 8192,
+      "speculative_tokens": 3,
+      "capture": "/path/to/k03/Plan_full/round_profile.json",
+      "trial": "/path/to/k03/Plan_full/result.json",
+      "workload": "/path/to/k03/Plan_full/workload.json",
+      "engine_status": "/path/to/k03/engine.json"
+    },
+    {
+      "name": "Plan_full_K6",
+      "agent_id": "Plan",
+      "context_lower": 0,
+      "context_upper": 8192,
+      "speculative_tokens": 6,
+      "capture": "/path/to/k06/Plan_full/round_profile.json",
+      "trial": "/path/to/k06/Plan_full/result.json",
+      "workload": "/path/to/k06/Plan_full/workload.json",
+      "engine_status": "/path/to/k06/engine.json"
+    }
+  ]
+}

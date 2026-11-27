@@ -35,6 +35,8 @@ class InstanceConfig:
     max_pending_requests: int = 128
     expected_vllm_version: str = "0.18.1"
     enable_cache_management: bool = False
+    cache_block_size: int | None = None
+    cache_cross_k: bool = False
     cpu_cache_bytes: int = 2147483648
     retained_gpu_fraction: float = 0.4
     cache_storage_root: str = "/root/nfs/sc_expansion/coreflow_mtp/run/cache_store"
@@ -65,6 +67,12 @@ class InstanceConfig:
             raise ValueError("gpu_memory_utilization must be between 0 and 1")
         if self.kv_cache_memory_bytes is not None and self.kv_cache_memory_bytes <= 0:
             raise ValueError("kv_cache_memory_bytes must be positive")
+        if self.cache_block_size is not None:
+            if (isinstance(self.cache_block_size, bool)
+                    or not isinstance(self.cache_block_size, int) or self.cache_block_size <= 0):
+                raise ValueError("cache_block_size must be a positive integer")
+            if self.max_num_batched_tokens < self.cache_block_size:
+                raise ValueError("token budget must cover the explicit cache block size")
         if self.request_timeout_seconds <= 0 or self.max_pending_requests < 1:
             raise ValueError("request timeout and queue capacity must be positive")
         if not 1 <= self.port <= 65535:
@@ -86,6 +94,15 @@ class InstanceConfig:
             raise ValueError("predictive cache policy requires cache management")
         if (self.cache_affinity_routing or self.execution_trace) and not self.enable_cache_management:
             raise ValueError("cache-affinity routing and engine trace require cache management")
+        if self.cache_cross_k:
+            if not self.enable_cache_management or self.speculative_k <= 0:
+                raise ValueError("cross-K cache requires cache management and positive MTP K")
+            if self.cache_block_size is None:
+                raise ValueError("cross-K cache requires an explicit common cache_block_size")
+            if self.expected_vllm_version != "0.18.1":
+                raise ValueError("cross-K cache ABI is validated only for vLLM 0.18.1")
+            if not self.is_cross_k_model:
+                raise ValueError("cross-K cache currently requires a local Qwen3.5/Qwen3.5-MoE hybrid MTP config")
 
     @property
     def context_range(self) -> list[int | None]:
@@ -121,6 +138,8 @@ class InstanceConfig:
             kwargs["compilation_config"] = {"mode": 0}
         if self.kv_cache_memory_bytes is not None:
             kwargs["kv_cache_memory_bytes"] = self.kv_cache_memory_bytes
+        if self.cache_block_size is not None:
+            kwargs["block_size"] = self.cache_block_size
         if self.enable_prefix_caching and self.is_hybrid_model:
             # Qwen3.5's linear-attention and MTP state do not support "all".
             # align is still best-effort APC, not retained/pinned workflow KV.
@@ -139,7 +158,37 @@ class InstanceConfig:
                 "compatibility_id": self.cache_compatibility_id,
                 "execution_trace": self.execution_trace,
             }}
+            if self.cache_cross_k:
+                kwargs["additional_config"]["coreflow_cache"].update({
+                    "cross_k": True, "family_id": self.cache_family_id,
+                    "block_size": self.cache_block_size,
+                })
         return kwargs
+
+    @property
+    def is_cross_k_model(self) -> bool:
+        """The format-2 state adapter is deliberately limited to known local configs."""
+        path = Path(self.model) / "config.json"
+        if not path.is_file():
+            return False
+        raw = json.loads(path.read_text())
+        if not isinstance(raw, dict):
+            return False
+        text = raw.get("text_config", raw)
+        if not isinstance(text, dict):
+            return False
+        architectures = set(raw.get("architectures", []))
+        supported_architectures = {
+            "Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM",
+            "Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM",
+        }
+        supported_types = {"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"}
+        return (bool(architectures & supported_architectures)
+                and raw.get("model_type") in supported_types
+                and text.get("model_type") in supported_types
+                and "linear_attention" in text.get("layer_types", [])
+                and isinstance(text.get("mtp_num_hidden_layers"), int)
+                and text["mtp_num_hidden_layers"] > 0)
 
     @property
     def is_hybrid_model(self) -> bool:
@@ -164,6 +213,27 @@ class InstanceConfig:
         return hashlib.sha256(json.dumps({"model": str(model.resolve()), "files": files,
             "dtype": self.dtype, "tp": self.tensor_parallel_size, "k": self.speculative_k,
             "vllm": self.expected_vllm_version}, sort_keys=True).encode()).hexdigest()
+
+    @property
+    def cache_family_id(self) -> str:
+        """Persistent-prefix family; concrete K and temporary state shapes are excluded.
+
+        Only the format-2 state adapter may use this instead of the unchanged
+        exact format-1 compatibility ID. A family match alone never licenses
+        raw-page copying or bypasses the worker's actual layout checks.
+        """
+        model = Path(self.model)
+        files = []
+        if model.is_dir():
+            for path in sorted(model.iterdir()):
+                if path.name.endswith((".json", ".safetensors")):
+                    stat = path.stat()
+                    files.append((path.name, stat.st_size, stat.st_mtime_ns))
+        payload = {"model": str(model.resolve()), "files": files, "dtype": self.dtype,
+                   "tp": self.tensor_parallel_size, "vllm": self.expected_vllm_version,
+                   "abi": "coreflow_native_prefix_v2", "block_size": self.cache_block_size,
+                   "execution_family": "mtp_positive" if self.speculative_k > 0 else "ar"}
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
     def public_dict(self) -> dict:
         result = asdict(self)

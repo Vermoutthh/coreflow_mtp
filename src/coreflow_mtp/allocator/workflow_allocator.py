@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Dict, List, Optional, Tuple
 
 from coreflow_mtp.allocator.instance_orchestrator import InstanceAssignment
@@ -39,9 +40,9 @@ class WorkflowAllocation:
 class WorkflowAllocator:
     """Top-level allocator for multi-agent workflow GPU distribution.
 
-    Starts with one instance per agent.  It then repeatedly gives one more
-    instance to the agent with the lowest normalized throughput until the GPU
-    budget is exhausted.
+    Starts with the minimum supported instance count per agent. It then scans agents from
+    lowest normalized throughput and gives one additional instance to the first
+    supported next-budget plan, until the budget or supported increments end.
     """
 
     def __init__(
@@ -91,19 +92,28 @@ class WorkflowAllocator:
         G = dp_gpu_step  # shorthand for readability
         if not agents:
             return WorkflowAllocation()
-        if G <= 0:
-            raise ValueError("dp_gpu_step must be positive")
+        if type(G) is not int or G <= 0:
+            raise ValueError("dp_gpu_step must be a positive integer")
+        if type(total_num_gpus) is not int or total_num_gpus < 0:
+            raise ValueError("total_num_gpus must be a nonnegative integer")
         if total_num_gpus % G != 0:
             raise ValueError(
                 "total_num_gpus must be divisible by dp_gpu_step/gpus_per_instance"
             )
-        if total_num_gpus < len(agents) * G:
+        if (type(min_instance_group) is not int or type(max_instance_group) is not int
+                or not 1 <= min_instance_group <= max_instance_group):
+            raise ValueError("valid integer context partition counts required")
+        initial_budget = G * min_instance_group
+        if total_num_gpus < len(agents) * initial_budget:
             raise ValueError(
-                "total_num_gpus is too small to allocate one instance per agent"
+                "total_num_gpus is too small for the minimum instance groups per agent"
             )
 
         # Compute agent invocation counts
         agent_invocations = self._analyzer.avg_num_invocations(agents)
+        if any(not math.isfinite(float(agent_invocations.get(agent, 0)))
+               or float(agent_invocations.get(agent, 0)) <= 0 for agent in agents):
+            raise ValueError("Every allocated agent needs positive finite invocation demand")
 
         # Build the per-agent throughput/allocation curve once.
         dp_results: Dict[str, Dict[int, InstanceAssignment]] = {}
@@ -119,10 +129,17 @@ class WorkflowAllocator:
                 reuse=reuse,
             )
 
-        # Start with one instance per agent, then allocate one instance at a
-        # time to the current workflow bottleneck.
-        gpus = [G] * len(agents)
-        allocated_gpus = len(agents) * G
+        # The default starts with one full-range instance as in the paper.
+        # An explicit multi-group minimum instead requires at least one
+        # instance per requested group; never start from a zero-capacity plan.
+        for agent in agents:
+            if not self._supported_assignment(dp_results[agent].get(initial_budget), initial_budget):
+                raise ValueError(f"No supported initial {initial_budget}-GPU plan for agent {agent}")
+
+        # Start with the permitted minimum, then scan bottlenecks in order.
+        # Missing next-budget plans are not extrapolated and can leave GPUs idle.
+        gpus = [initial_budget] * len(agents)
+        allocated_gpus = len(agents) * initial_budget
         iterations = 0
 
         while allocated_gpus < total_num_gpus:
@@ -138,10 +155,14 @@ class WorkflowAllocator:
                     f"throughputs={[f'{t:.2f}' for t in throughputs]}"
                 )
 
-            bottleneck_idx = min(
-                range(len(agents)),
-                key=lambda idx: (throughputs[idx], agents[idx]),
-            )
+            if allocated_gpus + G > total_num_gpus:
+                break
+            bottleneck_idx = next((idx for idx in sorted(
+                range(len(agents)), key=lambda idx: (throughputs[idx], agents[idx]))
+                if self._supported_assignment(dp_results[agents[idx]].get(gpus[idx] + G),
+                                              gpus[idx] + G)), None)
+            if bottleneck_idx is None:
+                break
             gpus[bottleneck_idx] += G
             allocated_gpus += G
             iterations += 1
@@ -165,6 +186,12 @@ class WorkflowAllocator:
             agent_invocations=agent_invocations,
             iterations=iterations,
         )
+
+    @staticmethod
+    def _supported_assignment(assignment: Optional[InstanceAssignment], budget: int) -> bool:
+        return (assignment is not None and bool(assignment.instances)
+                and math.isfinite(assignment.throughput) and assignment.throughput > 0
+                and sum(group[0] for group in assignment.instances) == budget)
 
     @staticmethod
     def _normalized_throughputs(

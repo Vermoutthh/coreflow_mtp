@@ -46,10 +46,12 @@ class AsyncController:
     @property
     def http_client(self):
         if self._http is None:
-            # Keep the original shared HTTPX client and default pool sizes.
-            # Retire idle sockets before Uvicorn's default 5-second timeout.
+            # Share the client and bound concurrency as before, but never
+            # reuse an idle HTTP/1 socket for a non-idempotent generation.
+            # A short idle expiry alone cannot exclude a peer-close race.
+            # Active generations are NOT closed, timed out sooner or retried.
             self._http = httpx.AsyncClient(timeout=600.0, limits=httpx.Limits(
-                max_connections=100, max_keepalive_connections=20, keepalive_expiry=1.0))
+                max_connections=100, max_keepalive_connections=0))
         return self._http
 
     async def get_scheduler(self, agent_id):
@@ -183,6 +185,7 @@ class AsyncController:
         payload = dict(request_id=f"q{state.query_id}_i{node.invocation_id}_r{node.repeat}",
                        agent_id=node.agent_id, workflow_id=str(state.query_id),
                        query_id=state.query_id, invocation_id=node.invocation_id,
+                       query_arrival_time=state.query.query_submit_time,
                        repeat=node.repeat, max_tokens=node.max_tokens, temperature=0.0)
         payload.update(min_tokens=node.min_tokens, ignore_eos=node.ignore_eos,
                        input_semantics=state.input_semantics)

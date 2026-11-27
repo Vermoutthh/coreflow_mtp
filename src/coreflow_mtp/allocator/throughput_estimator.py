@@ -61,6 +61,32 @@ class MTPResourceLimits:
             raise ValueError("non-KV workspace headroom must be nonnegative bytes")
 
 
+def _mtp_work_per_request(stats, mode):
+    """Return mixed rounds/output and the remaining decode work per request.
+
+    Check the mixture before multiplying by a trial arrival rate: otherwise a
+    tiny rate (or rate zero) could hide a workload-incompatible distribution.
+    Only relative roundoff at the equality boundary is normalized to zero;
+    an actually zero decode demand never permits positive mixed output.
+    """
+    mixed_rounds = mixed_output = 0.0
+    if stats.mean_prefill_tokens:
+        progress = mode.effective_prefill_tokens_per_round
+        output = mode.mixed_decode_tokens_per_round
+        if progress is None or not math.isfinite(progress) or progress <= 0:
+            raise ValueError("prefill demand requires explicit positive effective progress")
+        if output is None or not math.isfinite(output) or output < 0:
+            raise ValueError("finite nonnegative mixed decode yield required")
+        mixed_rounds = stats.mean_prefill_tokens / progress
+        mixed_output = mixed_rounds * output
+        if not math.isfinite(mixed_rounds) or not math.isfinite(mixed_output):
+            raise ValueError("nonfinite per-request mixed work")
+    remaining = stats.remaining_decode_tokens - mixed_output
+    if math.isclose(stats.remaining_decode_tokens, mixed_output, rel_tol=1e-12, abs_tol=0.0):
+        remaining = 0.0
+    return mixed_rounds, mixed_output, remaining
+
+
 @dataclass(frozen=True)
 class MTPExecutionMode:
     """One FIXED pair of pure-decode/mixed shapes throughout one bisection.
@@ -69,13 +95,15 @@ class MTPExecutionMode:
     U_mixed excludes the initial token of the newly prefilling request. Page
     demands include live hybrid/MTP states; workspace is additional to weights
     and preallocated KV pools. Missing resource evidence is not zero demand.
+    Pure-decode cost/yield may be None only when that class has no required
+    work; explicit zero yield instead describes witnessed zero service.
     """
 
     name: str
     k: int
     decode_batch_size: int
-    decode_seconds: float
-    decode_tokens_per_round: float
+    decode_seconds: Optional[float]
+    decode_tokens_per_round: Optional[float]
     mixed_decode_batch_size: int = 0
     mixed_seconds: Optional[float] = None
     mixed_decode_tokens_per_round: float = 0.0
@@ -102,14 +130,21 @@ class MTPExecutionMode:
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
-        if not self.name or self.decode_batch_size < 1:
-            raise ValueError("a named positive decode batch is required")
-        if not math.isfinite(self.decode_seconds) or self.decode_seconds <= 0:
+        for required in (self.decode_required_pages, self.mixed_required_pages):
+            if any(not isinstance(n, int) or isinstance(n, bool) or n < 0 for n in required.values()):
+                raise ValueError("page requirements must be nonnegative integer physical counts")
+        for workspace in (self.decode_workspace_bytes, self.mixed_workspace_bytes):
+            if workspace is not None and (
+                    not isinstance(workspace, int) or isinstance(workspace, bool) or workspace < 0):
+                raise ValueError("workspace requirements must be nonnegative integer bytes")
+        if not self.name:
+            raise ValueError("a named execution mode is required")
+        if self.decode_seconds is not None and (not math.isfinite(self.decode_seconds) or self.decode_seconds <= 0):
             raise ValueError("positive finite decode seconds required")
-        if not 0 <= self.decode_tokens_per_round <= self.decode_batch_size * (self.k + 1):
+        if self.decode_tokens_per_round is not None and (
+                not math.isfinite(self.decode_tokens_per_round)
+                or not 0 <= self.decode_tokens_per_round <= self.decode_batch_size * (self.k + 1)):
             raise ValueError("decode yield must be a TOTAL batch yield within B*(K+1)")
-        if not math.isfinite(self.decode_tokens_per_round):
-            raise ValueError("nonfinite decode yield")
         if not self.profiling_supported:
             reasons.append("missing_cost_or_yield_profile")
         if not self.native_shape_supported:
@@ -118,9 +153,8 @@ class MTPExecutionMode:
             reasons.append("preemption_or_recompute_not_covered")
         if not self.provenance.strip():
             reasons.append("missing_profile_provenance")
-        if self.decode_batch_size > limits.max_num_seqs or self.decode_batch_size * (self.k + 1) > limits.max_num_batched_tokens:
-            reasons.append("decode_shape_exceeds_engine_limits")
-        stages = [("decode", self.decode_required_pages, self.decode_workspace_bytes)]
+        stages = []
+        work_known = True
         if stats.mean_prefill_tokens > 0:
             if self.mixed_seconds is None or not math.isfinite(self.mixed_seconds) or self.mixed_seconds <= 0:
                 reasons.append("missing_mixed_latency")
@@ -128,6 +162,7 @@ class MTPExecutionMode:
                     or self.effective_prefill_tokens_per_round <= 0
                     or self.effective_prefill_tokens_per_round > self.scheduled_prefill_tokens):
                 reasons.append("invalid_effective_prefill_progress")
+                work_known = False
             if (not math.isfinite(self.mixed_decode_tokens_per_round)
                     or not 0 <= self.mixed_decode_tokens_per_round <= self.mixed_decode_batch_size * (self.k + 1)):
                 raise ValueError("mixed yield must exclude prefill output and stay within B_mixed*(K+1)")
@@ -135,6 +170,21 @@ class MTPExecutionMode:
                     or self.scheduled_prefill_tokens + self.mixed_decode_batch_size * (self.k + 1) > limits.max_num_batched_tokens):
                 reasons.append("mixed_shape_exceeds_engine_limits")
             stages.append(("mixed", self.mixed_required_pages, self.mixed_workspace_bytes))
+        if work_known:
+            _, _, remaining_decode = _mtp_work_per_request(stats, self)
+            if remaining_decode < 0:
+                reasons.append("mixed_decode_output_exceeds_request_demand")
+            if remaining_decode > 0:
+                if self.decode_batch_size < 1:
+                    reasons.append("missing_pure_decode_profile")
+                if self.decode_seconds is None:
+                    reasons.append("missing_decode_latency")
+                if self.decode_tokens_per_round is None:
+                    reasons.append("missing_decode_yield")
+                if (self.decode_batch_size > limits.max_num_seqs
+                        or self.decode_batch_size * (self.k + 1) > limits.max_num_batched_tokens):
+                    reasons.append("decode_shape_exceeds_engine_limits")
+                stages.append(("decode", self.decode_required_pages, self.decode_workspace_bytes))
         for stage, required, workspace in stages:
             if set(required) != set(limits.available_pages):
                 reasons.append(f"{stage}_physical_pool_profile_missing_or_mismatched")
@@ -273,24 +323,40 @@ class MTPExecutionDistribution:
                 raise ValueError("invalid preemption evidence")
             if r.preemptions or r.recompute:
                 reasons.append("preemption_or_recompute_not_covered")
+            if any(not isinstance(n, int) or isinstance(n, bool) or n < 0 for n in r.required_pages.values()):
+                raise ValueError("nonnegative integer physical page requirements required")
+        has_prefill = any(r.stage == "prefill" for r in self.states)
+        required_stages = set()
+        if stats.mean_prefill_tokens > 0 and not has_prefill:
+            reasons.append("missing_prefill_distribution")
+        elif not stats.mean_prefill_tokens or self.effective_prefill_tokens_per_round > 0:
+            _, _, remaining_decode = _mtp_work_per_request(stats, self)
+            if remaining_decode < 0:
+                reasons.append("mixed_decode_output_exceeds_request_demand")
+            if remaining_decode > 0:
+                required_stages.add("decode")
+                if not any(r.stage == "decode" for r in self.states):
+                    reasons.append("missing_pure_decode_distribution")
+        if stats.mean_prefill_tokens > 0:
+            required_stages.add("prefill")
+        for r in self.states:
+            if r.stage not in required_stages:
+                continue
+            qs = r.decode_query_lens + r.prefill_query_lens
             if sum(qs) > limits.max_num_batched_tokens or len(qs) > limits.max_num_seqs:
                 reasons.append("state_exceeds_engine_limits")
             if set(r.required_pages) != set(limits.available_pages):
                 reasons.append("state_physical_pool_profile_missing_or_mismatched")
-            elif any(not isinstance(n, int) or isinstance(n, bool) or n < 0 for n in r.required_pages.values()):
-                raise ValueError("nonnegative integer physical page requirements required")
             elif any(n > limits.available_pages[pool] for pool, n in r.required_pages.items()):
                 reasons.append("state_page_budget_exceeded")
-        if not any(r.stage == "decode" for r in self.states):
-            reasons.append("missing_pure_decode_distribution")
-        if stats.mean_prefill_tokens > 0 and not any(r.stage == "prefill" for r in self.states):
-            reasons.append("missing_prefill_distribution")
-        if self.workspace_bytes is None:
-            reasons.append("workspace_profile_missing")
-        elif not isinstance(self.workspace_bytes, int) or isinstance(self.workspace_bytes, bool) or self.workspace_bytes < 0:
+        if self.workspace_bytes is not None and (
+                not isinstance(self.workspace_bytes, int) or isinstance(self.workspace_bytes, bool) or self.workspace_bytes < 0):
             raise ValueError("workspace must be nonnegative integer bytes")
-        elif self.workspace_bytes > limits.non_kv_headroom_bytes:
-            reasons.append("workspace_budget_exceeded")
+        if required_stages:
+            if self.workspace_bytes is None:
+                reasons.append("workspace_profile_missing")
+            elif self.workspace_bytes > limits.non_kv_headroom_bytes:
+                reasons.append("workspace_budget_exceeded")
         return sorted(set(reasons))
 
 
@@ -363,33 +429,65 @@ class ThroughputEstimator:
 
         Do not clamp a negative remaining time, floor the average round count,
         credit speculative queries as accepted output, or add cache-overlap
-        output without an independently profiled execution mode.
+        output without an independently profiled execution mode. The legacy
+        ``decode_rounds_per_second``/``decode_supply_tokens_per_second`` fields
+        retain their available-time envelope semantics when decode is needed.
+        ``required_decode_*`` reports the demand-based counts/cost in Section
+        5.3. A zero-required class contributes zero without needing a profile.
         """
         if not math.isfinite(rate) or rate < 0:
             raise ValueError("rate must be finite and nonnegative")
         stats.validate()
-        if not math.isfinite(mode.decode_seconds) or mode.decode_seconds <= 0:
+        if mode.decode_seconds is not None and (
+                not math.isfinite(mode.decode_seconds) or mode.decode_seconds <= 0):
             raise ValueError("positive finite decode time required")
-        if stats.mean_prefill_tokens and (mode.effective_prefill_tokens_per_round <= 0
-                or mode.mixed_seconds is None or mode.mixed_seconds <= 0):
+        if mode.decode_tokens_per_round is not None and (
+                not math.isfinite(mode.decode_tokens_per_round) or mode.decode_tokens_per_round < 0):
+            raise ValueError("finite nonnegative decode yield required")
+        if stats.mean_prefill_tokens and (
+                mode.mixed_seconds is None or not math.isfinite(mode.mixed_seconds) or mode.mixed_seconds <= 0):
             raise ValueError("prefill demand requires an explicit positive mixed time and progress")
-        n_mixed = rate * stats.mean_prefill_tokens / mode.effective_prefill_tokens_per_round if stats.mean_prefill_tokens else 0.
+        mixed_per_request, _, remaining_decode = _mtp_work_per_request(stats, mode)
+        if remaining_decode < 0:
+            raise ValueError("mixed_decode_output_exceeds_request_demand: reconstruct the workload-conditioned profile")
+        needs_decode = remaining_decode > 0
+        if needs_decode and (mode.decode_seconds is None or mode.decode_tokens_per_round is None):
+            raise ValueError("remaining decode demand requires explicit pure-decode cost and yield")
+        n_mixed = rate * mixed_per_request
         mixed_time = n_mixed * mode.mixed_seconds if n_mixed else 0.
         cache_time = rate * stats.serial_cache_seconds_per_request
         remaining_time = 1. - mixed_time - cache_time
         demand = rate * stats.remaining_decode_tokens
+        mixed_output = n_mixed * mode.mixed_decode_tokens_per_round if n_mixed else 0.
+        if not needs_decode or rate == 0:
+            required_decode = required_decode_time = 0.
+        elif mode.decode_tokens_per_round > 0:
+            required_decode = rate * remaining_decode / mode.decode_tokens_per_round
+            required_decode_time = required_decode * mode.decode_seconds
+        else:
+            # A witnessed zero yield is known zero service, not missing data.
+            required_decode = required_decode_time = None
         if remaining_time < 0:
             n_decode = supply = None
             feasible = False
+        elif not needs_decode:
+            n_decode = 0.
+            supply = mixed_output
+            feasible = True
         else:
             n_decode = remaining_time / mode.decode_seconds
-            supply = n_mixed * mode.mixed_decode_tokens_per_round + n_decode * mode.decode_tokens_per_round
+            supply = mixed_output + n_decode * mode.decode_tokens_per_round
             feasible = supply >= demand
         return dict(feasible=feasible, rate_requests_per_second=rate,
             mixed_rounds_per_second=n_mixed, mixed_time_seconds=mixed_time,
             serial_cache_time_seconds=cache_time, remaining_decode_time_seconds=remaining_time,
             decode_rounds_per_second=n_decode, decode_supply_tokens_per_second=supply,
-            decode_demand_tokens_per_second=demand)
+            decode_demand_tokens_per_second=demand,
+            mixed_decode_output_tokens_per_second=mixed_output,
+            required_decode_rounds_per_second=required_decode,
+            required_decode_time_seconds=required_decode_time,
+            required_execution_time_seconds=(mixed_time + cache_time + required_decode_time
+                                             if required_decode_time is not None else None))
 
     @staticmethod
     def analyze_mtp_throughput(stats: MTPRequestStats, modes, limits: MTPResourceLimits,

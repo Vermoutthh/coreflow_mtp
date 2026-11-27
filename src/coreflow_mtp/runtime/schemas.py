@@ -21,6 +21,10 @@ class CacheKeyRequest(BaseModel):
     invocation_id: int | str
 
 
+class CacheReleaseRequest(CacheKeyRequest):
+    expected_entry_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class CacheLookupRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     prompt_token_ids: list[TokenId] = Field(min_length=1)
@@ -66,6 +70,7 @@ class GenerateRequest(BaseModel):
     workflow_id: str | None = None
     query_id: int | str | None = None
     invocation_id: int | str | None = None
+    query_arrival_time: float | None = Field(default=None, ge=0)
     repeat: int = Field(default=0, ge=0, strict=True)
     keep_cache_in_gpu: bool = False
     free_cache: bool = True

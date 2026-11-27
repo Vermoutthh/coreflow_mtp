@@ -28,16 +28,25 @@ def install_worker_trace(worker, trace_path, rank):
             # attention/decode work and must not become fake B=0 samples.
             return original(*args, **kwargs)
         new = {r.req_id: r for r in scheduled.scheduled_new_reqs}
-        contexts, prefill = [], []
+        # Counters from this SchedulerOutput precede this round's work. The
+        # runner's cached request objects have not been updated yet here.
+        cached = scheduled.scheduled_cached_reqs
+        computed = dict(zip(cached.req_ids, cached.num_computed_tokens))
+        computed.update({key: value.num_computed_tokens for key, value in new.items()})
+        contexts, prefill, external = [], [], {}
         for request_id in assignments:
             state = runner.requests.get(request_id) or new.get(request_id)
             if state is None:
+                external[request_id] = request_id
                 contexts.append(None)
                 prefill.append(None)
             else:
+                sampling = getattr(state, "sampling_params", None)
+                policy = (getattr(sampling, "extra_args", None) or {}).get("coreflow_cache") or {}
+                external[request_id] = policy.get("engine_request_id", request_id)
                 prompt = len(state.prompt_token_ids or [])
                 contexts.append(prompt + len(getattr(state, "output_token_ids", [])))
-                prefill.append(state.num_computed_tokens < prompt)
+                prefill.append(computed.get(request_id, state.num_computed_tokens) < prompt)
         torch.cuda.synchronize()
         started = time.perf_counter()
         result = original(*args, **kwargs)
@@ -45,6 +54,8 @@ def install_worker_trace(worker, trace_path, rank):
         elapsed = time.perf_counter() - started
         row = {"rank": rank, "request_ids": list(assignments), "batch_size": len(assignments),
                "context_lengths": contexts, "scheduled_tokens": assignments,
+               "num_computed_tokens": {key: computed.get(key) for key in assignments},
+               "external_request_ids": external,
                "all_decode": all(value is False for value in prefill),
                "worker_execute_wall_seconds": elapsed,
                "timing_boundary": "synchronized_GPUModelRunner_execute_model_not_executor_RPC",

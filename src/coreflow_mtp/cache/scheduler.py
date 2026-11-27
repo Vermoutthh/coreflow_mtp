@@ -10,11 +10,14 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 import time
 import uuid
 
 from vllm.v1.core.sched.scheduler import Scheduler
+
+from coreflow_mtp.cache.eviction import cpu_fifo_order, gpu_eviction_order
 
 
 class CacheScheduler(Scheduler):
@@ -22,6 +25,11 @@ class CacheScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         self.cf_settings = self.vllm_config.additional_config["coreflow_cache"]
         self.cf_entries = {}
+        # Host cleanup is post-commit and idempotent across TP ranks. A rank
+        # may have dropped its copy before another rank's RPC fails; such an
+        # error must not undo a valid GPU owner or expose stale CPU metadata.
+        self.cf_pending_host_cleanup = {}
+        self.cf_cleanup_errors = {}
         self.cf_engine = None
         self.cf_reports = {}
         self.cf_layout = []
@@ -29,7 +37,9 @@ class CacheScheduler(Scheduler):
         self.cf_step_stats = {"count": 0, "sum": 0,
                               "buckets": {str(b): 0 for b in (1, 2, 4, 8, 16, 32, 64, 128, 256)}}
         self.cf_counters = {"retained": 0, "offloaded": 0, "restored": 0,
-                            "imported": 0, "released": 0, "pressure_offloads": 0, "keepalive_expired": 0}
+                            "imported": 0, "released": 0, "pressure_offloads": 0,
+                            "pressure_releases": 0, "lease_revocations": 0,
+                            "keepalive_expired": 0}
         self.cf_max_blocks = max(1, int(self.kv_cache_config.num_blocks * self.cf_settings["gpu_fraction"]))
         # The scheduler import happens inside EngineCore.__init__. Adding one
         # named, version-pinned utility preserves main-loop serialization.
@@ -38,6 +48,17 @@ class CacheScheduler(Scheduler):
 
     def _cf_key(self, query_id, invocation_id):
         return json.dumps([str(query_id), str(invocation_id)], separators=(",", ":"))
+
+    def _cf_timestamps(self, query_id, arrival=None):
+        now = time.time()
+        if arrival is None:
+            arrival = min((value.get("query_arrival", value["created"])
+                           for value in self.cf_entries.values()
+                           if str(value["query_id"]) == str(query_id)), default=now)
+        if (isinstance(arrival, bool) or not isinstance(arrival, (int, float))
+                or not math.isfinite(arrival) or arrival < 0):
+            raise ValueError("query arrival must be a finite nonnegative timestamp")
+        return {"created": now, "last_used": now, "query_arrival": float(arrival)}
 
     def _cf_worker(self, action, entry, artifact_dir=None):
         if self.cf_engine is None:
@@ -61,14 +82,45 @@ class CacheScheduler(Scheduler):
                 if block.ref_cnt == 0:
                     pool._maybe_evict_cached_block(block)
 
-    def _cf_release(self, key):
-        entry = self.cf_entries.pop(key, None)
-        if entry is not None:
-            self._cf_drop_gpu(entry, evict=True)
-            self._cf_worker("drop", entry)
-            self.cf_counters["released"] += 1
+    def _cf_cleanup_host(self, entry):
+        """Best-effort post-commit host deletion, safe after partial TP success."""
+        if not hasattr(self, "cf_pending_host_cleanup"):
+            self.cf_pending_host_cleanup = {}
+            self.cf_cleanup_errors = {}
+        entry_id = entry["entry_id"]
+        # Worker drop only needs the entry ID, not possibly obsolete GPU IDs.
+        pending = {"entry_id": entry_id, "groups": []}
+        self.cf_pending_host_cleanup[entry_id] = pending
+        try:
+            self._cf_worker("drop", pending)
+        except Exception as exc:
+            self.cf_cleanup_errors[entry_id] = str(exc)
+            return False
+        self.cf_pending_host_cleanup.pop(entry_id, None)
+        self.cf_cleanup_errors.pop(entry_id, None)
+        return True
 
-    def _cf_offload(self, entry):
+    def _cf_retry_cleanup(self):
+        for entry in list(getattr(self, "cf_pending_host_cleanup", {}).values()):
+            self._cf_cleanup_host(entry)
+
+    def _cf_release(self, key, expected_entry_id=None):
+        entry = self.cf_entries.get(key)
+        if entry is None:
+            return {"released": False, "reason": "not_found"}
+        if expected_entry_id is not None and entry["entry_id"] != expected_entry_id:
+            return {"released": False, "reason": "version_mismatch",
+                    "entry_id": entry["entry_id"]}
+        # Local reference release precedes directory removal; a worker-side
+        # host cleanup failure cannot roll back this committed deletion.
+        self._cf_drop_gpu(entry, evict=True)
+        del self.cf_entries[key]
+        self.cf_counters["released"] += 1
+        cleaned = self._cf_cleanup_host(entry)
+        return {"released": True, "entry_id": entry["entry_id"],
+                "cleanup_pending": not cleaned}
+
+    def _cf_offload(self, entry, protected_entries=()):
         if entry["location"] == "cpu":
             return entry
         started = time.perf_counter()
@@ -76,17 +128,28 @@ class CacheScheduler(Scheduler):
         while True:
             try:
                 evidence = self._cf_worker("snapshot", entry)
+                # A successful new snapshot supersedes any cleanup retry for
+                # an older partial copy of this same versioned entry.
+                getattr(self, "cf_pending_host_cleanup", {}).pop(entry["entry_id"], None)
+                getattr(self, "cf_cleanup_errors", {}).pop(entry["entry_id"], None)
                 break
             except Exception as exc:
+                # snapshot installs each rank's host copy only after that
+                # rank has finished copying. Clean partial TP success before
+                # retrying; the authoritative owner is still on the GPU.
+                self._cf_cleanup_host(entry)
                 if "CPU cache" not in str(exc):
                     raise
-                victims = [v for v in self.cf_entries.values() if v is not entry and v["location"] == "cpu"]
+                victims = cpu_fifo_order(self.cf_entries.values(), exclude_entry_ids=[
+                    entry["entry_id"], *(v["entry_id"] for v in protected_entries)])
                 if not victims:
-                    raise
-                victim = min(victims, key=lambda value: value["created"])
-                self._cf_release(self._cf_key(victim["query_id"], victim["invocation_id"]))
+                    raise MemoryError("CPU cache budget exhausted during offload") from exc
+                victim = victims[0]
+                self._cf_release(self._cf_key(victim["query_id"], victim["invocation_id"]),
+                                 expected_entry_id=victim["entry_id"])
         self._cf_drop_gpu(entry, evict=True)
         entry["location"] = "cpu"
+        entry["cpu_retained_at"] = time.time()
         entry["copy_evidence"] = evidence
         self.cf_counters["offloaded"] += 1
         self._cf_record_swap("d2h", evidence, time.perf_counter() - started)
@@ -157,7 +220,8 @@ class CacheScheduler(Scheduler):
                     entry = {"entry_id": uuid.uuid4().hex, "query_id": policy["query_id"],
                              "invocation_id": policy["invocation_id"], "location": "gpu",
                              "groups": groups, "token_ids": list(request.all_token_ids),
-                             "reusable_tokens": reusable, "created": time.time(),
+                             "reusable_tokens": reusable,
+                             **self._cf_timestamps(policy["query_id"], policy.get("query_arrival_time")),
                              "keep_cache_in_gpu": policy.get("keep_cache_in_gpu", False)}
                     adaptive = policy.get("adaptive_policy")
                     decision = None
@@ -201,9 +265,13 @@ class CacheScheduler(Scheduler):
                 self.cf_reports.pop(next(iter(self.cf_reports)))
         super()._free_blocks(request)
 
-    def _cf_restore(self, entry):
+    def _cf_restore(self, entry, protected_entries=()):
         if entry["location"] == "gpu":
             return entry
+        # Offloading a GPU victim may need to evict another CPU owner first.
+        # Protect the authoritative source through that nested FIFO as well
+        # as through the outer GPU victim selection.
+        transaction_protected = (entry, *protected_entries)
         started = time.perf_counter()
         from vllm import SamplingParams
         from vllm.v1.request import Request
@@ -216,11 +284,13 @@ class CacheScheduler(Scheduler):
         if count + len(hard_ids) > self.cf_max_blocks:
             raise MemoryError("entry exceeds the explicit GPU residency budget")
         if pool.get_num_free_blocks() < count:
-            for other in sorted(self.cf_entries.values(), key=lambda e: e["created"]):
-                if other is not entry and other["location"] == "gpu" and not other["keep_cache_in_gpu"]:
-                    self._cf_offload(other)
+            for other in gpu_eviction_order(self.cf_entries.values(), now=time.monotonic(),
+                    exclude_entry_ids=[entry["entry_id"], *(v["entry_id"] for v in protected_entries)]):
+                self._cf_offload(other, protected_entries=transaction_protected)
                 if pool.get_num_free_blocks() >= count:
                     break
+        if pool.get_num_free_blocks() < count:
+            raise MemoryError("insufficient free GPU blocks for cache restore")
         fresh = pool.get_new_blocks(count)
         cursor = 0
         plan = copy.deepcopy(entry)
@@ -244,42 +314,50 @@ class CacheScheduler(Scheduler):
                     physical = pool.blocks[block["block_id"]]
                     physical.block_hash = value
                     pool.cached_block_hash_to_block.insert(value, physical)
-            entry["groups"] = plan["groups"]
-            entry["location"] = "gpu"
-            entry["copy_evidence"] = evidence
-            # CPU data is not silently kept after an explicit swap-in.
-            self._cf_worker("drop", entry)
-            self.cf_counters["restored"] += 1
-            self._cf_record_swap("h2d", evidence, time.perf_counter() - started)
-            return entry
         except BaseException:
             for block in fresh:
                 if block.block_hash is not None:
+                    # Native eviction pops (hash, block_id), not the complete
+                    # hash bucket: another owner may have identical content.
                     pool._maybe_evict_cached_block(block)
+                    # An insert can fail before adding this block to the map;
+                    # native eviction then leaves the unregistered hash set.
+                    if block.block_hash is not None:
+                        block.reset_hash()
             pool.free_blocks(fresh)
             raise
+        # Publication of every hash is the commit point. The CPU directory
+        # and old page IDs remain untouched on every pre-commit failure.
+        entry["groups"] = plan["groups"]
+        entry["location"] = "gpu"
+        entry.pop("cpu_retained_at", None)
+        entry["last_used"] = time.time()
+        entry["copy_evidence"] = evidence
+        self.cf_counters["restored"] += 1
+        self._cf_record_swap("h2d", evidence, time.perf_counter() - started)
+        self._cf_cleanup_host(entry)
+        return entry
 
     def schedule(self):
         self._cf_mark_expired()
-        # Preserve forward progress when pinned owners otherwise exhaust the
-        # native pool. At this synchronous boundary no model step is in flight.
-        pool = self.kv_cache_manager.block_pool
-        reserve = min(pool.num_gpu_blocks // 3, max(2, self.max_model_len // self.block_size))
-        gpu = sorted((e for e in self.cf_entries.values() if e["location"] == "gpu" and not e["keep_cache_in_gpu"]), key=lambda e: e["created"])
-        held = sum(len(self._cf_unique_blocks(e)) for e in gpu)
-        for entry in gpu:
-            if pool.get_num_free_blocks() >= reserve and held <= self.cf_max_blocks:
-                break
-            try:
-                count = len(self._cf_unique_blocks(entry))
-                self._cf_offload(entry)
-                held -= count
-                self.cf_counters["pressure_offloads"] += 1
-            except MemoryError:
-                # Bounded cache follows eviction semantics when both tiers are
-                # full; metadata is removed, never advertised as still resident.
-                self._cf_release(self._cf_key(entry["query_id"], entry["invocation_id"]))
-        output = super().schedule()
+        self._cf_retry_cleanup()
+        from coreflow_mtp.cache.pressure import allocate_with_cache_pressure
+        manager = self.kv_cache_manager
+        native_allocate = manager.allocate_slots
+        had_override = "allocate_slots" in vars(manager)
+        previous_override = vars(manager).get("allocate_slots")
+        # Delegate the exact page requirement to native vLLM. Only a genuine
+        # failed allocation can revoke completed leases; hybrid deferrals and
+        # impossible requests must not cause speculative cache eviction.
+        manager.allocate_slots = lambda *args, **kwargs: allocate_with_cache_pressure(
+            self, native_allocate, *args, **kwargs)
+        try:
+            output = super().schedule()
+        finally:
+            if had_override:
+                manager.allocate_slots = previous_override
+            else:
+                del manager.allocate_slots
         count = len(output.num_scheduled_tokens)
         if count:
             self.cf_step_stats["count"] += 1
@@ -299,6 +377,7 @@ class CacheScheduler(Scheduler):
 
     def cf_command(self, core, payload):
         self.cf_engine = core
+        self._cf_retry_cleanup()
         op = payload["op"]
         if op == "validate":
             self.cf_layout = self._cf_worker("layout", {"entry_id": "", "groups": []})
@@ -345,6 +424,8 @@ class CacheScheduler(Scheduler):
                     "model": self.vllm_config.model_config.model,
                     "tensor_parallel_size": self.parallel_config.tensor_parallel_size,
                     "speculative_k": self.num_spec_tokens,
+                    "cleanup_pending": list(getattr(self, "cf_pending_host_cleanup", {})),
+                    "cleanup_errors": dict(getattr(self, "cf_cleanup_errors", {})),
                     "cpu_cache_workers": self._cf_worker("host_state", {"entry_id": "", "groups": []})}
         key = self._cf_key(payload["query_id"], payload["invocation_id"])
         entry = self.cf_entries.get(key)
@@ -366,10 +447,10 @@ class CacheScheduler(Scheduler):
                     self._cf_restore(entry)
                 except MemoryError:
                     return {"found": False, "reason": "gpu_budget_recompute"}
+            entry["last_used"] = time.time()
             return {"found": True, "reusable_tokens": n}
         if op == "release":
-            self._cf_release(key)
-            return {"released": entry is not None}
+            return self._cf_release(key, payload.get("expected_entry_id"))
         if self.get_num_unfinished_requests():
             if payload.get("wait_for_idle"):
                 return {"deferred": True}
@@ -386,32 +467,55 @@ class CacheScheduler(Scheduler):
             return {"found": True, "entry": entry}
         if op == "export":
             directory = Path(self.cf_settings["storage_root"]) / uuid.uuid4().hex
-            if entry["location"] == "gpu":
-                self._cf_worker("snapshot", entry)
-            evidence = self._cf_worker("save_artifact", entry, str(directory))
-            if entry["location"] == "gpu":
-                self._cf_worker("drop", entry)
+            try:
+                if entry["location"] == "gpu":
+                    self._cf_worker("snapshot", entry)
+                evidence = self._cf_worker("save_artifact", entry, str(directory))
+            finally:
+                if entry["location"] == "gpu":
+                    self._cf_cleanup_host(entry)
             manifest = copy.deepcopy(entry)
             manifest.update(format_version=1, model=self.vllm_config.model_config.model,
                             speculative_k=self.num_spec_tokens,
                             tensor_parallel_size=self.parallel_config.tensor_parallel_size,
                             compatibility_id=self.cf_settings["compatibility_id"],
                             copy_evidence=evidence, artifact_dir=str(directory))
+            if self.cf_settings.get("cross_k", False):
+                if not self.cf_layout:
+                    raise RuntimeError("logical prefix export requires actual worker layout validation")
+                manifest.update(format_version=2, cache_family_id=self.cf_settings["family_id"],
+                    common_block_size=self.cf_settings["block_size"],
+                    logical_groups=copy.deepcopy(self.cf_layout[0]["logical_specs"]))
             return manifest
         if op == "import":
             manifest = payload["manifest"]
-            if (manifest.get("format_version") != 1 or
-                manifest.get("compatibility_id") != self.cf_settings["compatibility_id"] or
-                manifest["model"] != self.vllm_config.model_config.model or
-                manifest["speculative_k"] != self.num_spec_tokens or
-                manifest["tensor_parallel_size"] != self.parallel_config.tensor_parallel_size):
-                raise ValueError("migration requires compatible model, K, TP and format")
-            groups = manifest["groups"]
+            if manifest.get("format_version") == 2:
+                if (not self.cf_settings.get("cross_k", False) or not self.cf_layout
+                    or type(manifest.get("speculative_k")) is not int or manifest["speculative_k"] <= 0
+                    or self.num_spec_tokens <= 0
+                    or manifest.get("cache_family_id") != self.cf_settings["family_id"]
+                    or manifest.get("common_block_size") != self.cf_settings["block_size"]
+                    or manifest["model"] != self.vllm_config.model_config.model
+                    or type(manifest.get("tensor_parallel_size")) is not int
+                    or manifest["tensor_parallel_size"] != self.parallel_config.tensor_parallel_size):
+                    raise ValueError("logical migration requires a compatible positive-K model/TP/cache family")
+                from coreflow_mtp.cache.transport import remap_logical_groups
+                groups = remap_logical_groups(manifest["groups"], manifest["logical_groups"],
+                                             self.cf_layout[0]["logical_specs"])
+            else:
+                if (manifest.get("format_version") != 1 or self.cf_settings.get("cross_k", False) or
+                    manifest.get("compatibility_id") != self.cf_settings["compatibility_id"] or
+                    manifest["model"] != self.vllm_config.model_config.model or
+                    manifest["speculative_k"] != self.num_spec_tokens or
+                    manifest["tensor_parallel_size"] != self.parallel_config.tensor_parallel_size):
+                    raise ValueError("migration requires compatible model, K, TP and format")
+                groups = manifest["groups"]
             if [g["gid"] for g in groups] != list(range(len(self.kv_cache_config.kv_cache_groups))):
                 raise ValueError("migration must contain every KV/GDN/MTP group exactly once")
             tokens = manifest["token_ids"]
             if (not isinstance(tokens, list) or len(tokens) > self.max_model_len or
                 any(type(token) is not int or token < 0 for token in tokens) or
+                type(manifest.get("reusable_tokens")) is not int or
                 not 0 < manifest["reusable_tokens"] < len(tokens)):
                 raise ValueError("invalid migration token metadata")
             for group in groups:
@@ -421,20 +525,25 @@ class CacheScheduler(Scheduler):
                     for p in positions) or positions != sorted(set(positions))):
                     raise ValueError("invalid or duplicate migration block positions")
             imported = copy.deepcopy(manifest)
+            imported["groups"] = copy.deepcopy(groups)
             imported.update(entry_id=uuid.uuid4().hex, query_id=payload["query_id"],
-                            invocation_id=payload["invocation_id"], location="cpu", created=time.time(),
+                            invocation_id=payload["invocation_id"], location="cpu",
+                            **self._cf_timestamps(payload["query_id"], manifest.get("query_arrival")),
                             keep_cache_in_gpu=payload.get("keep_cache_in_gpu", True))
             try:
                 self._cf_worker("load_artifact", imported, manifest["artifact_dir"])
+                imported["cpu_retained_at"] = time.time()
                 if payload.get("keep_cache_in_gpu", True):
-                    self._cf_restore(imported)
+                    # Until the replacement commits, the old destination
+                    # remains an independent authoritative cache owner.
+                    self._cf_restore(imported, protected_entries=(entry,) if entry is not None else ())
                 self._cf_release(key)
                 self.cf_entries[key] = imported
                 self.cf_counters["imported"] += 1
                 return {"imported": True, "entry": imported}
             except BaseException:
                 self._cf_drop_gpu(imported, evict=True)
-                self._cf_worker("drop", imported)
+                self._cf_cleanup_host(imported)
                 raise
         raise ValueError(f"unknown cache operation {op}")
 

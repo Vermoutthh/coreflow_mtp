@@ -150,6 +150,7 @@ class VllmV1Backend:
             extra_args={"coreflow_cache": {
                 "engine_request_id": engine_request_id,
                 "query_id": request.query_id, "invocation_id": request.invocation_id,
+                "query_arrival_time": request.query_arrival_time,
                 "keep_cache_in_gpu": request.keep_cache_in_gpu, "free_cache": request.free_cache,
                 **({"adaptive_policy": adaptive} if adaptive is not None else {}),
             }} if self.config.enable_cache_management and request.query_id is not None and request.invocation_id is not None else None,

@@ -103,6 +103,14 @@ class CacheWorkerExtension:
                              if any(value.layout for value in storages.values()) else {})})
             tensors[gid] = storages
         layout = hashlib.sha256(json.dumps(specs, sort_keys=True).encode()).hexdigest()
+        if settings.get("cross_k", False):
+            from coreflow_mtp.cache.transport import LogicalPrefixTransport
+            logical = LogicalPrefixTransport(self, tensors)
+            if action == "layout":
+                return {"rank": rank, "layout": layout, "specs": specs,
+                        "physical_page_layout_validated": True,
+                        **logical.run("layout", entry_id, groups)}
+            return logical.run(action, entry_id, groups, artifact_dir)
         if action == "layout":
             return {"rank": rank, "layout": layout, "specs": specs, "physical_page_layout_validated": True}
 

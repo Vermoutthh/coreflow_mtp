@@ -10,27 +10,44 @@ from typing import Dict, List, Optional, Tuple
 class MTPIntervalCapacity:
     """One explicitly profiled interval/K; raw rates are LLM requests/s.
 
-    Traffic fractions MUST come from the complete target workload, not the
-    balanced profiling samples. None means explicitly unsupported, not zero.
+    Invocation demand MUST come from the complete target workload, not balanced
+    profiling samples. Prefer ``requests_per_invocation`` (including zero-visit
+    invocations). Legacy query/exit fractions are valid only if every invocation
+    visits the interval in at most one contiguous run. The default legacy flag
+    preserves existing positional tables, whose callers assert that assumption.
+    A direct demand count always takes precedence over those legacy fractions.
+    None capacity means explicitly unsupported, not zero.
     """
 
     lower_bound: int
     upper_bound: int
     k: int
     requests_per_second: Optional[float]
-    out_proportion: float
-    query_proportion: float
-    provenance: str
+    out_proportion: Optional[float] = None
+    query_proportion: Optional[float] = None
+    provenance: str = ""
     unsupported_reason: str = ""
+    requests_per_invocation: Optional[float] = None
+    legacy_contiguous_visit_assumption: bool = True
 
     def __post_init__(self):
         if (any(type(v) is not int for v in (self.lower_bound, self.upper_bound, self.k))
                 or self.lower_bound < 0 or self.upper_bound <= self.lower_bound or self.k < 0):
             raise ValueError("valid initial context interval and nonnegative K required")
-        if (not self.provenance or not math.isfinite(self.out_proportion)
-                or not math.isfinite(self.query_proportion)
-                or not 0 < self.out_proportion <= 1 or not 0 < self.query_proportion <= 1):
-            raise ValueError("full-workload nonempty traffic fractions and provenance required")
+        if not self.provenance or type(self.legacy_contiguous_visit_assumption) is not bool:
+            raise ValueError("full-workload invocation demand and provenance required")
+        direct = self.requests_per_invocation
+        if direct is not None:
+            if isinstance(direct, bool) or not math.isfinite(direct) or direct <= 0:
+                raise ValueError("positive direct requests_per_invocation required; omit zero-demand intervals")
+        elif not self.legacy_contiguous_visit_assumption:
+            raise ValueError("re-entered intervals require direct requests_per_invocation")
+        fractions = (self.out_proportion, self.query_proportion)
+        if any(value is not None for value in fractions) or direct is None:
+            if any(value is None or isinstance(value, bool)
+                   or not math.isfinite(value) or not 0 < value <= 1
+                   for value in fractions):
+                raise ValueError("full-workload nonempty legacy traffic fractions required")
         if self.requests_per_second is None:
             if not self.unsupported_reason:
                 raise ValueError("unknown/unsupported capacity needs an explicit reason")
@@ -39,9 +56,24 @@ class MTPIntervalCapacity:
             raise ValueError("positive supported LLM capacity or explicit unsupported evidence required")
 
     @property
+    def effective_requests_per_invocation(self):
+        if self.requests_per_invocation is not None:
+            return self.requests_per_invocation
+        return self.query_proportion / self.out_proportion
+
+    @property
+    def demand_normalization(self):
+        return ("direct_request_count_per_all_invocations"
+                if self.requests_per_invocation is not None
+                else "legacy_query_over_exit_ratio_assuming_contiguous_visits")
+
+    @property
     def normalized_throughput(self):
         if self.requests_per_second is None:
             return None
+        if self.requests_per_invocation is not None:
+            return self.requests_per_second / self.requests_per_invocation
+        # Preserve arithmetic and old fixtures for the contiguous-visit case.
         return self.requests_per_second * self.out_proportion / self.query_proportion
 
 
@@ -164,11 +196,15 @@ class InstanceOrchestrator:
             if row.lower_bound not in edges or row.upper_bound not in edges:
                 raise ValueError("capacity interval is not on the requested grid")
             interval = (row.lower_bound,row.upper_bound)
-            fractions = (row.out_proportion,row.query_proportion)
-            if interval in traffic and any(not math.isclose(a,b,rel_tol=1e-12,abs_tol=1e-12)
-                                           for a,b in zip(traffic[interval],fractions)):
-                raise ValueError("different K values must use the SAME target workload traffic")
-            traffic[interval] = fractions
+            previous = traffic.get(interval)
+            if previous is not None:
+                if not math.isclose(previous.effective_requests_per_invocation,
+                                    row.effective_requests_per_invocation,
+                                    rel_tol=1e-12, abs_tol=1e-12):
+                    raise ValueError("different K values must use the SAME target workload invocation demand")
+                # Direct counts are authoritative even when their legacy
+                # query/exit diagnostics differ (for example after re-entry).
+            traffic[interval] = row
             entries[key] = row
         required = [(a,b,k) for i,a in enumerate(edges[:-1]) for b in edges[i+1:] for k in ks]
         missing = [list(key) for key in required if key not in entries]
@@ -204,6 +240,8 @@ class InstanceOrchestrator:
                     K=evidence.k, LLM_requests_per_second=evidence.requests_per_second,
                     normalized_single_instance_throughput=normalized,
                     out_proportion=evidence.out_proportion, query_proportion=evidence.query_proportion,
+                    requests_per_invocation=evidence.effective_requests_per_invocation,
+                    demand_normalization=evidence.demand_normalization,
                     provenance=evidence.provenance))
             output[gpus] = dict(status="candidate" if groups else "no_feasible_partition_or_GPU_budget",
                 throughput=assignment.throughput if groups else None, instances=groups)

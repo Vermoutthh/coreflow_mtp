@@ -131,13 +131,17 @@ class RequestAnalyzer:
         self, lower_bound: int, upper_bound: int, agent_name: str,
         reuse: bool = True,
     ) -> dict:
-        """Use the ORIGINAL range/grouping logic, with unrounded MTP demand.
+        """Use the original request selection, with direct MTP invocation demand.
 
         Each trace record is one LLM call, not one token, source history or
         workflow. Outputs must already be recorded for this workload/model;
         this method does not predict future response lengths. The initial
         prefill-produced token is credited once, separately from decode yield.
         A trace may specify ``initial_output_tokens`` explicitly (0 or 1).
+
+        ``requests_per_invocation`` divides selected calls by ALL invocations
+        of this agent, including invocations that never visit the interval.
+        Unlike the legacy query/exit ratio, this remains valid after re-entry.
         """
         if (not isinstance(lower_bound, int) or isinstance(lower_bound, bool)
                 or not isinstance(upper_bound, int) or isinstance(upper_bound, bool)
@@ -194,8 +198,9 @@ class RequestAnalyzer:
 
         total_llm_calls = 0
         total_out = 0
-        node_ids_in_range: set[str] = set()
-        node_ids_all: set[str] = set()
+        node_ids_in_range: set = set()
+        node_ids_all: set = set()
+        legacy_contiguous_visit_assumption = True
 
         for workflow_key, trace_nodes in node_list.items():
             # Group nodes by (node_id, repeat)
@@ -209,9 +214,13 @@ class RequestAnalyzer:
                 agent_nodes[nid][int(repeat_str)] = node
 
             for nid, repeat_dict in agent_nodes.items():
-                unique_nid = f"{workflow_key}_{nid}"
+                # Exact MTP demand must not alias IDs containing underscores.
+                # Keep the old identifier convention on the legacy AR path.
+                unique_nid = (workflow_key, nid) if precise else f"{workflow_key}_{nid}"
                 node_ids_all.add(unique_nid)
                 sorted_repeats = sorted(repeat_dict.keys())
+                visited_interval = False
+                left_interval = False
 
                 for i, r in enumerate(sorted_repeats):
                     node = repeat_dict[r]
@@ -220,6 +229,9 @@ class RequestAnalyzer:
                     context_length = input_tokens + cached_tokens
 
                     if lower_bound <= context_length < upper_bound:
+                        if left_interval:
+                            legacy_contiguous_visit_assumption = False
+                        visited_interval = True
                         if precise:
                             values = (input_tokens, output_tokens, cached_tokens)
                             if any(v < 0 or int(v) != v for v in values):
@@ -236,7 +248,7 @@ class RequestAnalyzer:
                             initial_outputs.append(initial)
                             selected_workflows.add(workflow_key)
                             selected_sources.add(node.get("source_id", f"{workflow_key}_{node['node_id']}"))
-                        node_ids_in_range.add(f"{workflow_key}_{nid}")
+                        node_ids_in_range.add(unique_nid)
                         total_llm_calls += 1
 
                         decode_lengths.append(output_tokens)
@@ -254,6 +266,8 @@ class RequestAnalyzer:
                             next_context = next_input + next_cached
                             if not (lower_bound <= next_context < upper_bound):
                                 total_out += 1
+                    elif visited_interval:
+                        left_interval = True
 
         if precise:
             count = total_llm_calls
@@ -262,6 +276,10 @@ class RequestAnalyzer:
             return {
                 "status": "observed" if count else "empty",
                 "request_count": count,
+                "total_invocation_count": len(node_ids_all),
+                "visiting_invocation_count": len(node_ids_in_range),
+                "requests_per_invocation": count / len(node_ids_all) if node_ids_all else None,
+                "legacy_contiguous_visit_assumption": legacy_contiguous_visit_assumption,
                 "workflow_count": len(selected_workflows),
                 "source_count": len(selected_sources),
                 "mean_prefill_tokens": mean(prefill),

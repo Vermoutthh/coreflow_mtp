@@ -17,6 +17,8 @@ def main():
     parser.add_argument("--invocations", required=True, help="JSON mapping agent ID to average invocations per workflow")
     parser.add_argument("--gpus", type=int, required=True)
     parser.add_argument("--allowed-k", type=int, nargs="+")
+    parser.add_argument("--allow-conditional-profile", action="store_true",
+                        help="explicitly plan from native conditional execution estimates, not validated stable capacity")
     parser.add_argument("--max-instance-group", type=int, default=3)
     parser.add_argument("--min-instance-group", type=int, default=1)
     parser.add_argument("--output", required=True)
@@ -24,7 +26,8 @@ def main():
     try:
         result = allocate_from_capacity_table(CapacityTable.load(args.capacity_table), args.gpus,
             json.loads(Path(args.invocations).read_text()), args.max_instance_group,
-            args.min_instance_group, args.allowed_k)
+            args.min_instance_group, args.allowed_k,
+            allow_conditional_profile=args.allow_conditional_profile)
     except (ValueError, KeyError, OSError) as exc:
         parser.exit(1, f"{exc}\n")
     path = Path(args.output)

@@ -181,17 +181,46 @@ class AsyncAgentScheduler:
         if info is None or not info.is_ready:
             return None
         info.local_inflight += 1
+        started = time.monotonic()
         try:
             response = await self._http.post(f"{info.endpoint}/generate", json=node_dict)
             response.raise_for_status()
             return response.json()
         except Exception as exc:
-            # ReadError('') has an empty str(). Preserve its type with ordinary
-            # logging, rather than a custom HTTP client or a hidden POST retry.
-            logger.warning("dispatch failed for %s: %r", instance_id, exc)
+            # The peer may already have executed this request. Never silently
+            # retry POST: retain the exception chain and identifying metadata,
+            # but do not log prompts, token arrays, headers or generated text.
+            logger.warning(
+                "dispatch failed for %s (%s/generate) request_id=%s query_id=%s "
+                "invocation_id=%s repeat=%s elapsed=%.3fs: %r",
+                instance_id, info.endpoint, node_dict.get("request_id"),
+                node_dict.get("query_id"), node_dict.get("invocation_id"),
+                node_dict.get("repeat"), time.monotonic() - started, exc, exc_info=True)
             return {"success": False, "error": f"{type(exc).__name__}: {exc!r}"}
         finally:
             info.local_inflight -= 1
+
+    @staticmethod
+    def _cache_migration_compatible(source: InstanceInfo, target: InstanceInfo) -> bool:
+        if source.model != target.model:
+            return False
+        source_cross_k = source.capabilities.get("cache_cross_k") is True
+        target_cross_k = target.capabilities.get("cache_cross_k") is True
+        if not source_cross_k and not target_cross_k:
+            # Preserve the original format-1 same-K selection. Successful
+            # import still validates the complete model/runtime page layout.
+            return source.speculative_tokens == target.speculative_tokens
+        # Format-2 canonical caches cannot be exchanged with a format-1 peer,
+        # even when their current K happens to agree. The advertised family
+        # includes the common block size and the shared persistent-state ABI.
+        source_family = source.capabilities.get("cache_family_id")
+        target_family = target.capabilities.get("cache_family_id")
+        return (source_cross_k and target_cross_k
+                and source.speculative_tokens > 0 and target.speculative_tokens > 0
+                and isinstance(source.model, str) and bool(source.model.strip())
+                and source.num_gpus == target.num_gpus
+                and isinstance(source_family, str) and bool(source_family.strip())
+                and isinstance(target_family, str) and source_family == target_family)
 
     async def maybe_migrate_request(self, source_instance_id=None, **kwargs):
         source = self._im.get(source_instance_id)
@@ -203,7 +232,7 @@ class AsyncAgentScheduler:
         candidates = [info for info in self._im.get_instances_for_agent(self.agent_id)
             if info.instance_id != source_instance_id and info.capabilities.get("cache_migration")
             and info.context_range is not None and info.context_range[0] <= length < info.context_range[1]
-            and info.speculative_tokens == source.speculative_tokens and info.model == source.model]
+            and self._cache_migration_compatible(source, info)]
         if not candidates:
             return {"migrated": False, "reason": "no_compatible_destination"}
         target = min(candidates, key=lambda info: (max(info.active_requests, info.local_inflight), info.instance_id))

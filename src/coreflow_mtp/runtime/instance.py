@@ -23,7 +23,7 @@ from fastapi.responses import PlainTextResponse
 
 from .backend import GenerationBackend, VllmV1Backend
 from .config import InstanceConfig
-from .schemas import (GenerateRequest, TokenizeRequest, CacheKeyRequest, CacheMigrationRequest,
+from .schemas import (GenerateRequest, TokenizeRequest, CacheKeyRequest, CacheReleaseRequest, CacheMigrationRequest,
                       CacheLookupRequest, ToolObservationRequest)
 
 LOGGER = logging.getLogger(__name__)
@@ -43,8 +43,8 @@ class InstanceRuntime:
         self.cached_tokens_total = 0
         self.request_seconds_total = 0.
 
-    def capabilities(self) -> dict[str, bool]:
-        return {
+    def capabilities(self) -> dict[str, bool | str]:
+        result: dict[str, bool | str] = {
             "real_generation": True,
             "mtp": self.config.speculative_k > 0,
             "prefix_caching": self.config.enable_prefix_caching,
@@ -52,10 +52,16 @@ class InstanceRuntime:
             "retained_gpu_entries": self.config.enable_cache_management,
             "cpu_swap": self.config.enable_cache_management,
             "cache_migration": self.config.enable_cache_management,
+            "cache_cross_k": self.config.cache_cross_k,
             "predictive_cache": self.config.cache_policy_profile is not None,
             "cache_affinity_routing": self.config.cache_affinity_routing,
             "dynamic_speculative_k": False,
         }
+        if self.config.cache_cross_k:
+            # Candidate discovery only: import still verifies each actual
+            # worker's layout and checkpoint before publishing native hashes.
+            result["cache_family_id"] = self.config.cache_family_id
+        return result
 
     def status(self) -> dict:
         return {
@@ -307,7 +313,7 @@ def create_app(config: InstanceConfig, *, backend: GenerationBackend | None = No
             raise HTTPException(409 if "quiescent" in message else 422, message) from exc
 
     @app.post("/cache/release")
-    async def release_cache(req: CacheKeyRequest):
+    async def release_cache(req: CacheReleaseRequest):
         return await cache_command(dict(op="release", **req.model_dump()))
 
     @app.post("/cache/lookup")
@@ -385,10 +391,17 @@ def create_app(config: InstanceConfig, *, backend: GenerationBackend | None = No
         release_error = None
         if req.move and result.get("imported"):
             try:
+                expected = manifest.get("entry_id")
+                if not isinstance(expected, str) or not expected:
+                    raise ValueError("source manifest has no entry version; refusing unversioned move release")
                 async with httpx.AsyncClient(timeout=60) as client:
-                    response = await client.post(req.source_url.rstrip("/") + "/cache/release", json=key)
+                    response = await client.post(req.source_url.rstrip("/") + "/cache/release",
+                        json=dict(key, expected_entry_id=expected))
                     response.raise_for_status()
-                    source_released = bool(response.json().get("released"))
+                    released = response.json()
+                    source_released = bool(released.get("released"))
+                    if not source_released:
+                        release_error = released.get("reason", "source ownership was not released")
             except Exception as exc:
                 release_error = str(exc)
         artifact_error = None
@@ -442,6 +455,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--request-timeout-seconds", type=float, default=600)
     parser.add_argument("--max-pending-requests", type=int, default=128)
     parser.add_argument("--enable-cache-management", action="store_true")
+    parser.add_argument("--cache-block-size", type=int, help="explicit common native allocator block size in tokens")
+    parser.add_argument("--cache-cross-k", action="store_true", help="enable validated format-2 persistent-prefix transfer between positive MTP K values")
     parser.add_argument("--cpu-cache-bytes", type=int, default=2147483648)
     parser.add_argument("--retained-gpu-fraction", type=float, default=.4)
     parser.add_argument("--cache-storage-root", default="/root/nfs/sc_expansion/coreflow_mtp/run/cache_store")

@@ -9,12 +9,17 @@ CAPABILITY_KEYS = (
     "cache_migration", "prefix_hashes",
     "predictive_cache",
     "cache_affinity_routing",
+    "cache_cross_k",
 )
 
 
-def normalize_capabilities(value: dict | None = None) -> dict[str, bool]:
+def normalize_capabilities(value: dict | None = None) -> dict[str, bool | str]:
     value = value or {}
-    return {key: value.get(key) is True for key in CAPABILITY_KEYS}
+    result: dict[str, bool | str] = {key: value.get(key) is True for key in CAPABILITY_KEYS}
+    family = value.get("cache_family_id")
+    if result["cache_cross_k"] and isinstance(family, str) and family.strip():
+        result["cache_family_id"] = family
+    return result
 
 
 @dataclass
@@ -26,7 +31,7 @@ class InstanceInfo:
     context_range: tuple[int, int] | None = None
     num_gpus: int = 1
     speculative_tokens: int = 0
-    capabilities: dict[str, bool] = field(default_factory=normalize_capabilities)
+    capabilities: dict[str, bool | str] = field(default_factory=normalize_capabilities)
     active_requests: int = 0
     local_inflight: int = 0
     status: str = "starting"
