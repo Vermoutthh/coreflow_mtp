@@ -16,6 +16,32 @@ def tensor_digest(tensor):
     return hashlib.sha256(tensor.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
 
 
+def select_prefix_groups(groups, specs, reusable_tokens):
+    """Keep all leased KV pages and one checkpoint per GDN layer at the native hit."""
+    by_gid = {spec["gid"]: spec for spec in specs}
+    if (not specs or len(by_gid) != len(specs) or len(groups) != len(specs)
+            or {g["gid"] for g in groups} != set(by_gid)):
+        raise ValueError("prefix export requires each logical group exactly once")
+    if type(reusable_tokens) is not int or reusable_tokens <= 0:
+        raise ValueError("invalid native prefix length")
+    selected = []
+    for group in groups:
+        spec = by_gid[group["gid"]]
+        if spec["kind"] == "attention":
+            # MTP may replay the final KV block to recover hidden states.
+            # Dropping that guard page here would shorten the next lookup.
+            selected.append(group)
+            continue
+        if spec["kind"] != "gdn":
+            raise ValueError("unknown logical cache group")
+        blocks = [b for b in group["blocks"]
+                  if (b["position"] + 1) * spec["block_size"] == reusable_tokens]
+        if len(blocks) != 1:
+            raise ValueError("missing or duplicate GDN checkpoint at native hit boundary")
+        selected.append(dict(group, blocks=blocks))
+    return selected
+
+
 def remap_logical_groups(groups, source_specs, destination_specs):
     """Map actual source pages by stable layer identity, not source group ID."""
     def index(specs):
@@ -157,7 +183,28 @@ class LogicalPrefixTransport:
             raise ValueError("logical prefix layer coverage/byte accounting mismatch")
         return by_gid, found
 
-    def run(self, action, entry_id, groups, artifact_dir=None):
+    def _export_prefix(self, value, groups, boundary):
+        """Project a validated CPU copy without modifying its owner's snapshot."""
+        selected = select_prefix_groups(groups, self.specs, boundary)
+        if selected == groups:
+            return value
+        _, expected = self._expected(selected)
+        records = []
+        for record in value["records"]:
+            key = (record["group"], record["name"], record["kind"])
+            positions = expected[key][0]
+            if positions != record["positions"]:
+                row = record["positions"].index(positions[0])
+                # torch.save serializes the entire backing storage of a view.
+                data = record["data"][row:row + 1].clone()
+                record = dict(record, positions=positions, data=data, digest=tensor_digest(data))
+            records.append(record)
+        nbytes = sum(r["data"].numel() * r["data"].element_size() for r in records)
+        projected = dict(value, records=records, bytes=nbytes)
+        self._validate(projected, selected)
+        return projected
+
+    def run(self, action, entry_id, groups, artifact_dir=None, export_boundary=None):
         import torch
         from vllm.distributed import get_tensor_model_parallel_rank
         rank = get_tensor_model_parallel_rank()
@@ -281,6 +328,8 @@ class LogicalPrefixTransport:
                             if torch.count_nonzero(conv[block["block_id"], state["history"]:]).item():
                                 raise RuntimeError("destination speculative convolution workspace was not reset")
         elif action == "save_artifact":
+            if export_boundary is not None:
+                value = self._export_prefix(value, groups, export_boundary)
             artifact = path()
             artifact.parent.mkdir(parents=True, exist_ok=True)
             torch.save(value, artifact)

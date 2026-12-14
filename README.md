@@ -133,6 +133,8 @@ MTP 容量预算检查混合轮输出与目标请求需求是否一致，不会�
 - 默认严格 context 区间路由；原缓存优先兼容模式需 controller `--routing-policy coreflow` 与实例 `--cache-affinity-routing`，外区间复用必须有实际原生命中。
 - `/metrics` 提供实际请求、token、缓存及调度 batch 指标；`--execution-trace-dir` 为可选同步诊断，会扰动计时，不作为未插桩性能。
 
-缓存迁移默认仍限同机、相同模型／K／TP 的完成请求可复用前缀，使用原格式 1。对于本地 Qwen3.5／Qwen3.5-MoE hybrid MTP，可在两端显式开启 `--cache-cross-k --cache-block-size TOKEN_COUNT`，以相同公共块大小使用格式 2，在正 K 之间转换持久前缀状态；目标实例按自己的 K 重建临时工作区，不直接复制源推测尾部。原生实际块大小与层布局仍须通过校验。
+默认使用格式 1，迁移同一主机上模型、K 和 TP 相同的实例之间的已完成请求前缀。对于本地 Qwen3.5／Qwen3.5-MoE hybrid MTP，可在两端显式开启 `--cache-cross-k --cache-block-size TOKEN_COUNT`，以相同公共块大小使用格式 2，在正 K 之间迁移前缀。原生实际块大小与层布局仍须通过校验。
+
+格式 2 导出所有有效的目标模型和 MTP Attention KV 页，每个 GDN 层只导出原生可复用边界上的一份卷积历史和循环状态。源缓存可以在 GPU 或 CPU 上。目标实例按自己的 K 重建临时工作区，实际跳过的 prefill 长度由 vLLM 在下一次请求时确定。
 
 不支持运行中请求迁移；跨 K 路径拒绝 K=0、不同模型／TP、跨主机及不兼容布局。公共块大小改变执行配置，必须重新 profiling，并计入实际迁移与恢复成本，不能直接套用旧 profile 或视为零成本。细节见 [缓存协议](docs/缓存功能迁移.md) 与 [系统设计](docs/迁移设计.md)。服务默认 loopback、无鉴权，不应暴露公网。

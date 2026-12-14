@@ -60,11 +60,22 @@ class CacheScheduler(Scheduler):
             raise ValueError("query arrival must be a finite nonnegative timestamp")
         return {"created": now, "last_used": now, "query_arrival": float(arrival)}
 
-    def _cf_worker(self, action, entry, artifact_dir=None):
+    def _cf_worker(self, action, entry, artifact_dir=None, *, export_boundary=None):
         if self.cf_engine is None:
             raise RuntimeError("cache bridge has not been initialized")
-        return self.cf_engine.collective_rpc("coreflow_tensor_cache", timeout=120,
-            args=(action, entry["entry_id"], entry["groups"], artifact_dir))
+        args = (action, entry["entry_id"], entry["groups"], artifact_dir)
+        if export_boundary is not None:
+            args += (export_boundary,)
+        return self.cf_engine.collective_rpc("coreflow_tensor_cache", timeout=120, args=args)
+
+    def _cf_export_groups(self, entry):
+        if not self.cf_settings.get("cross_k", False):
+            return entry["groups"]
+        if not self.cf_layout:
+            raise RuntimeError("logical prefix export requires actual worker layout validation")
+        from coreflow_mtp.cache.transport import select_prefix_groups
+        return select_prefix_groups(entry["groups"], self.cf_layout[0]["logical_specs"],
+                                    entry["reusable_tokens"])
 
     def _cf_unique_blocks(self, entry):
         pool = self.kv_cache_manager.block_pool
@@ -466,23 +477,28 @@ class CacheScheduler(Scheduler):
             entry.pop("expired_keepalive", None)
             return {"found": True, "entry": entry}
         if op == "export":
+            groups = self._cf_export_groups(entry)
+            # Never replace the owner's block list. A later move must release
+            # all of its original references, including unexported GDN pages.
+            on_gpu = entry["location"] == "gpu"
+            snapshot = dict(entry, groups=groups) if on_gpu else entry
+            boundary = None if on_gpu or groups == entry["groups"] else entry["reusable_tokens"]
             directory = Path(self.cf_settings["storage_root"]) / uuid.uuid4().hex
             try:
-                if entry["location"] == "gpu":
-                    self._cf_worker("snapshot", entry)
-                evidence = self._cf_worker("save_artifact", entry, str(directory))
+                if on_gpu:
+                    self._cf_worker("snapshot", snapshot)
+                evidence = self._cf_worker("save_artifact", snapshot, str(directory),
+                                           export_boundary=boundary)
             finally:
-                if entry["location"] == "gpu":
+                if on_gpu:
                     self._cf_cleanup_host(entry)
-            manifest = copy.deepcopy(entry)
+            manifest = copy.deepcopy(dict(entry, groups=groups))
             manifest.update(format_version=1, model=self.vllm_config.model_config.model,
                             speculative_k=self.num_spec_tokens,
                             tensor_parallel_size=self.parallel_config.tensor_parallel_size,
                             compatibility_id=self.cf_settings["compatibility_id"],
                             copy_evidence=evidence, artifact_dir=str(directory))
             if self.cf_settings.get("cross_k", False):
-                if not self.cf_layout:
-                    raise RuntimeError("logical prefix export requires actual worker layout validation")
                 manifest.update(format_version=2, cache_family_id=self.cf_settings["family_id"],
                     common_block_size=self.cf_settings["block_size"],
                     logical_groups=copy.deepcopy(self.cf_layout[0]["logical_specs"]))

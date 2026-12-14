@@ -19,7 +19,8 @@ def digest_tensor(tensor):
 
 class CacheWorkerExtension:
     def coreflow_tensor_cache(self, action: str, entry_id: str, groups: list,
-                              artifact_dir: str | None = None) -> dict:
+                              artifact_dir: str | None = None,
+                              export_boundary: int | None = None) -> dict:
         import torch
         from vllm.distributed import get_tensor_model_parallel_rank
 
@@ -110,7 +111,7 @@ class CacheWorkerExtension:
                 return {"rank": rank, "layout": layout, "specs": specs,
                         "physical_page_layout_validated": True,
                         **logical.run("layout", entry_id, groups)}
-            return logical.run(action, entry_id, groups, artifact_dir)
+            return logical.run(action, entry_id, groups, artifact_dir, export_boundary)
         if action == "layout":
             return {"rank": rank, "layout": layout, "specs": specs, "physical_page_layout_validated": True}
 
